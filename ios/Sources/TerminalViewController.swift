@@ -52,6 +52,9 @@ final class TerminalViewController: UIViewController {
     private lazy var shellSession = ShellSession(shell: defaultSandboxShell)
     private var companion: CompanionTransport?
     private var companionSession: InMemoryTerminalSession?
+    /// Pending "Reconnecting…" banner, held back while the link's own fast
+    /// retry burst runs (see `companionStateChanged`).
+    private var reconnectBannerWork: DispatchWorkItem?
     private let headerBar = UIStackView()
     private let contextLabel = UILabel()
     private let titleLabel = UILabel()
@@ -747,13 +750,22 @@ final class TerminalViewController: UIViewController {
     private func companionStateChanged(_ state: CompanionTransport.State) {
         // The status line earns its place only while the link is in doubt;
         // once connected it yields to the project · branch context line.
-        statusLabel.isHidden = false
-        contextLabel.isHidden = true
+        reconnectBannerWork?.cancel()
+        reconnectBannerWork = nil
         switch state {
         case .connecting:
-            statusLabel.text = localized("Connecting…")
+            showStatus(localized("Connecting…"))
         case .reconnecting:
-            statusLabel.text = localized("Reconnecting…")
+            // A drop that heals inside the reconnect burst (0.5s, 1s, 2s) is a
+            // blip, not an outage, and the re-attach repaints the same screen.
+            // Announcing it is what makes a link that is doing its job read as
+            // unstable — so the banner waits out the burst and appears only if
+            // the link is really gone.
+            let work = DispatchWorkItem { [weak self] in
+                self?.showStatus(localized("Reconnecting…"))
+            }
+            reconnectBannerWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
         case .connected:
             statusLabel.isHidden = true
             contextLabel.isHidden = contextLabel.text?.isEmpty ?? true
@@ -773,16 +785,22 @@ final class TerminalViewController: UIViewController {
                 companion?.reassertGrid()
             }
         case .failed(let reason):
-            statusLabel.text = localized("Connection failed")
+            showStatus(localized("Connection failed"))
             let alert = UIAlertController(title: localized("Companion connection failed"), message: reason, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: localized("OK"), style: .default) { [weak self] _ in
                 self?.close()
             })
             present(alert, animated: true)
         case .closed:
-            statusLabel.text = localized("Disconnected")
+            showStatus(localized("Disconnected"))
             companionSession?.finish(exitCode: 0, runtimeMilliseconds: 0)
         }
+    }
+
+    private func showStatus(_ text: String) {
+        statusLabel.text = text
+        statusLabel.isHidden = false
+        contextLabel.isHidden = true
     }
 
     /// The light/dark pair from settings; libghostty switches slots as the

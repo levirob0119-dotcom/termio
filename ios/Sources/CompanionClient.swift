@@ -15,7 +15,14 @@ final class CompanionClient: NSObject {
     private let url: URL
     private var task: URLSessionWebSocketTask?
     // Main-queue delegate so all state and callbacks stay on one queue.
-    private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        // A phone in an elevator or mid-handoff would otherwise fail the connect
+        // instantly and burn a backoff step; waiting for the path means the
+        // socket comes up the moment the radio does.
+        configuration.waitsForConnectivity = true
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+    }()
     private var stopped = true
     private var isConnected = false
     private var policy = ReconnectPolicy()
@@ -129,8 +136,10 @@ final class CompanionClient: NSObject {
         task?.cancel(with: .goingAway, reason: nil)
         let task = session.webSocketTask(with: url)
         // A `file` reply for a 1 MB source is ~1.4 MB of base64 JSON — past
-        // the 1 MB default cap, which would kill the socket mid-read.
-        task.maximumMessageSize = 8 << 20
+        // the 1 MB default cap, which would kill the socket mid-read. Matches
+        // the Mac's own 16 MB ceiling: a cap below the server's turns any
+        // oversized frame it is willing to send into an unexplained reconnect.
+        task.maximumMessageSize = 16 << 20
         self.task = task
         task.resume()
         receive(on: task)

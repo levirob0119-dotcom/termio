@@ -133,6 +133,16 @@ final class CompanionServer {
     private var lastRoster: CompanionRoster?
     private var pollTimer: Timer?
     private var ticks = 0
+    /// Uptime of the last frame heard from each connection — any frame, and a
+    /// pong counts. A peer that has answered nothing for `silenceLimit` is
+    /// gone whether or not its TCP has noticed.
+    private var lastHeardByConnection: [ObjectIdentifier: TimeInterval] = [:]
+    /// Uptime at the previous tick, so a stalled main runloop or a Mac that
+    /// slept cannot be mistaken for every phone going silent at once.
+    private var lastTickAt: TimeInterval = 0
+    /// Two missed pings plus slack. Below this, a phone on a slow cellular hop
+    /// gets reaped mid-session; far above it, a dead phone keeps the winsize.
+    private static let silenceLimit: TimeInterval = 50
 
     /// The one port everything agrees on: the app serves here, dev-run.sh
     /// points the phone here, and the Settings ▸ Mobile QR encodes it. A dev-channel
@@ -164,6 +174,17 @@ final class CompanionServer {
         // A dev relaunch rebinds while the old instance's sockets sit in
         // TIME_WAIT; without reuse the new listener dies silently.
         params.allowLocalEndpointReuse = true
+        // A phone that leaves coverage or sleeps mid-session never sends a FIN,
+        // and the default TCP user timeout leaves that half-open socket on the
+        // books for minutes. It is not a harmless ghost: its bridge still owns
+        // the PTY's winsize, so the Mac's own window stays sized to a phone that
+        // is gone. Keepalive probes reap it in ~25s instead.
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 10
+            tcp.keepaliveInterval = 5
+            tcp.keepaliveCount = 3
+        }
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         // Phone uploads (photos for prompts) arrive as one base64 text frame;
@@ -206,13 +227,32 @@ final class CompanionServer {
     private func tick() {
         broadcastIfChanged()
         ticks += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        // A tick that arrives late (the Mac slept, or the main runloop was
+        // blocked) means nobody was listening for pongs during the gap, not
+        // that every phone died. Forgive the silence and start the clock over.
+        let gap = now - lastTickAt
+        if lastTickAt > 0, gap > 5 {
+            for id in lastHeardByConnection.keys { lastHeardByConnection[id] = now }
+        }
+        lastTickAt = now
         // Active pings (autoReplyPing only answers the peer's): keeps NAT /
         // proxy mappings warm and surfaces half-dead links within ~20s.
         if ticks % 20 == 0 {
             let meta = NWProtocolWebSocket.Metadata(opcode: .ping)
             let context = NWConnection.ContentContext(identifier: "ping", metadata: [meta])
-            for connection in connectionByID.values {
-                connection.send(content: Data("hb".utf8), contentContext: context, completion: .idempotent)
+            for (id, connection) in connectionByID {
+                // The send failing is the cheap signal; the silence sweep below
+                // is the one that catches a socket the OS still believes in.
+                connection.send(content: Data("hb".utf8), contentContext: context,
+                                completion: .contentProcessed { [weak self] error in
+                    guard error != nil else { return }
+                    Task { @MainActor in self?.drop(id) }
+                })
+            }
+            for (id, heard) in lastHeardByConnection where now - heard > Self.silenceLimit {
+                Log.companion.notice("reaping silent phone link after \(Int(now - heard), privacy: .public)s")
+                drop(id)
             }
         }
     }
@@ -229,12 +269,14 @@ final class CompanionServer {
         connectionByID.removeAll()
         connections.removeAll()
         authenticatedWireByConnection.removeAll()
+        lastHeardByConnection.removeAll()
     }
 
     private func accept(_ connection: NWConnection) {
         let id = ObjectIdentifier(connection)
         connections.insert(id)
         connectionByID[id] = connection
+        lastHeardByConnection[id] = ProcessInfo.processInfo.systemUptime
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:
@@ -272,6 +314,7 @@ final class CompanionServer {
         connectionByID[id] = nil
         connections.remove(id)
         authenticatedWireByConnection[id] = nil
+        lastHeardByConnection[id] = nil
     }
 
     private func receive(on connection: NWConnection) {
@@ -279,6 +322,13 @@ final class CompanionServer {
             if error != nil {
                 Task { @MainActor in self?.drop(ObjectIdentifier(connection)) }
                 return
+            }
+            // Any frame is proof of life — a pong from the keepalive ping most
+            // of the time, since an attached phone that is only reading sends
+            // nothing else for minutes at a stretch.
+            let heardAt = ProcessInfo.processInfo.systemUptime
+            Task { @MainActor in
+                self?.lastHeardByConnection[ObjectIdentifier(connection)] = heardAt
             }
             let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                 as? NWProtocolWebSocket.Metadata
